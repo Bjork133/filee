@@ -14,7 +14,9 @@ and WOFF2; Office Open XML variants and colour palettes are handled in Python.
 """
 
 import base64
+import binascii
 import bz2
+import ctypes
 import csv
 import email
 import email.policy
@@ -23,10 +25,13 @@ import html
 import io
 import json
 import lzma
+import math
 import os
 import posixpath
 import re
 import shutil
+import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -64,11 +69,13 @@ ENGINE_LABELS = {
     "pdf-slides": "PDF slides",
     "model3d": "3D models",
     "cad": "CAD",
+    "7zip": "7-Zip",
+    "libredwg": "LibreDWG",
 }
 
 ARCHIVE_ZIP_EXTS = {"zip", "jar", "zxp", "nupkg", "apks", "aab", "msix",
                     "mcpack", "mcaddon", "mcworld", "mctemplate", "mrpack"}
-ARCHIVE_TAR_EXTS = {"tar", "tgz", "tbz2", "txz", "tz"}
+ARCHIVE_TAR_EXTS = {"tar", "tgz", "tbz2", "txz"}
 ARCHIVE_WRITE_TARGETS = ["zip", "tar", "tgz", "tbz2", "txz"]
 COMPRESSED_FORMATS = ["gz", "bz2", "xz"]
 BUILTIN_ENGINES = {"ooxml", "palette", "archive", "markdown", "subtitles",
@@ -152,10 +159,9 @@ _kind("compressed", "gz bz2 xz lzma z lz zst")
 
 IMAGE_TARGETS = [
     "jpg", "png", "webp", "avif", "heic", "jxl", "jp2", "psd", "psb", "tga",
-    "ppm", "icns", "apng", "mng", "ico", "cur", "tiff", "bmp", "gif", "qoi",
+    "ppm", "mng", "ico", "cur", "tiff", "bmp", "gif", "qoi",
     "dds", "pcx", "xpm", "xbm", "wbmp", "pam", "pfm", "sgi", "ras", "miff",
-    "dpx", "exr", "hdr", "fits", "cal", "xcf", "kra", "ora", "pdn", "vtf",
-    "blp", "ilbm", "aseprite", "svgz", "svg", "pdf", "eps", "ps",
+    "dpx", "exr", "hdr", "fits", "cal", "aseprite", "svgz", "svg", "pdf", "eps", "ps",
 ]
 
 AUDIO_TARGETS = [
@@ -309,11 +315,45 @@ def find_engine(engine):
     return shutil.which(engine)
 
 
+def magick_writable_formats(binary):
+    try:
+        result = subprocess.run(
+            [binary, "-list", "format"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    formats = set()
+    for line in result.stdout.splitlines():
+        match = re.match(r"^\s*([A-Za-z0-9]+)\*?\s+\S+\s+([rw-]{2})[+-]?\s", line)
+        if match and match.group(2)[1] == "w":
+            formats.add(match.group(1).upper())
+    return formats
+
+
 def catalog():
     engines = {name: bool(find_engine(name)) for name in ENGINE_LABELS}
+    targets = {kind: list(entries) for kind, entries in TARGETS.items()}
+    magic = find_engine("magick")
+    if magic:
+        writable = magick_writable_formats(magic)
+        if writable:
+            for kind in ("image", "vector"):
+                targets[kind] = [
+                    entry for entry in targets[kind]
+                    if entry["engine"] != "magick" or entry["to"].upper() in writable
+                ]
+    # CSV/TSV keep only points; shape-capable geo sources would lose lines and areas.
+    targets_by_ext = {
+        ext: [entry for entry in targets["geo"] if entry["to"] not in ("csv", "tsv")]
+        for ext in ("geojson", "kml", "gpx", "rtz", "osm")
+    }
     return {
         "kinds": KINDS,
-        "targets": TARGETS,
+        "targets": targets,
+        "targetsByExt": targets_by_ext,
         "engines": engines,
         "labels": ENGINE_LABELS,
     }
@@ -404,11 +444,51 @@ def allocate_outputs(src, ext, count):
         attempt += 1
 
 
+def _move_no_overwrite(source, destination):
+    """Move a finished file into place without ever replacing an existing path."""
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        raise ConversionError("failed", detail="output file already exists")
+    except OSError:
+        try:
+            fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            raise ConversionError("failed", detail="output file already exists")
+        os.close(fd)
+        try:
+            shutil.copy2(source, destination)
+        except Exception:
+            try:
+                os.unlink(destination)
+            except OSError:
+                pass
+            raise
+        os.unlink(source)
+    else:
+        os.unlink(source)
+
+
+def _preexec_fn(parent_pid):
+    """Make a child die with this script so tools like ffmpeg do not linger."""
+    def setup():
+        if not sys.platform.startswith("linux"):
+            return
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        except Exception:
+            pass
+        if os.getppid() != parent_pid:
+            os._exit(1)
+    return setup
+
+
 def run_checked(argv, engine, cwd=None):
     try:
         result = subprocess.run(
             argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            check=False, cwd=cwd,
+            check=False, cwd=cwd, preexec_fn=_preexec_fn(os.getpid()),
         )
     except FileNotFoundError:
         raise ConversionError("missing_tool", tool=ENGINE_LABELS.get(engine, engine))
@@ -420,6 +500,10 @@ def run_checked(argv, engine, cwd=None):
         ]
         detail = lines[-1] if lines else f"exit {result.returncode}"
         raise ConversionError("failed", detail=detail)
+
+
+def _natural_key(name):
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
 
 
 def convert_magick(binary, src, target):
@@ -442,29 +526,48 @@ def convert_magick(binary, src, target):
             raise ConversionError("failed", detail=detail or "magick failed")
         data = base64.b64encode(png.stdout).decode("ascii")
         width, height = size[0], size[1]
-        out = allocate_outputs(src, "svg", 1)[0]
-        out.write_text(
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-            f'viewBox="0 0 {width} {height}"><image width="{width}" height="{height}" '
-            f'href="data:image/png;base64,{data}"/></svg>\n',
-            encoding="utf-8",
+        with tempfile.TemporaryDirectory(prefix="filee-magick-") as temp:
+            work = Path(temp) / "out.svg"
+            work.write_text(
+                f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+                f'viewBox="0 0 {width} {height}"><image width="{width}" height="{height}" '
+                f'href="data:image/png;base64,{data}"/></svg>\n',
+                encoding="utf-8",
+            )
+            out = allocate_outputs(src, "svg", 1)[0]
+            _move_no_overwrite(work, out)
+            return [out]
+    with tempfile.TemporaryDirectory(prefix="filee-magick-") as temp:
+        folder = Path(temp)
+        work = folder / f"out.{target}"
+        run_checked([binary, str(src), "-quality", "90", str(work)], "magick")
+        produced = sorted(
+            (path for path in folder.iterdir() if path.is_file()),
+            key=lambda path: _natural_key(path.name),
         )
-        return [out]
-    out = allocate_outputs(src, target, 1)[0]
-    run_checked([binary, str(src), "-quality", "90", str(out)], "magick")
-    return [out]
+        if not produced:
+            raise ConversionError("no_output")
+        outputs = allocate_outputs(src, target, len(produced))
+        for path, out in zip(produced, outputs):
+            _move_no_overwrite(path, out)
+        return outputs
 
 
 def convert_ffmpeg(binary, src, target):
-    out = allocate_outputs(src, target, 1)[0]
-    cmd = [binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(src)]
-    if target in AUDIO_ARGS:
-        cmd += ["-vn"] + AUDIO_ARGS[target]
-    elif target in VIDEO_ARGS:
-        cmd += VIDEO_ARGS[target]
-    cmd.append(str(out))
-    run_checked(cmd, "ffmpeg")
-    return [out]
+    with tempfile.TemporaryDirectory(prefix="filee-ffmpeg-") as temp:
+        work = Path(temp) / f"out.{target}"
+        cmd = [binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(src)]
+        if target in AUDIO_ARGS:
+            cmd += ["-vn"] + AUDIO_ARGS[target]
+        elif target in VIDEO_ARGS:
+            cmd += VIDEO_ARGS[target]
+        cmd.append(str(work))
+        run_checked(cmd, "ffmpeg")
+        if not work.is_file():
+            raise ConversionError("no_output")
+        out = allocate_outputs(src, target, 1)[0]
+        _move_no_overwrite(work, out)
+        return [out]
 
 
 def convert_libreoffice(binary, src, target, kind):
@@ -956,31 +1059,68 @@ def _safe_member(base, name):
     return target
 
 
+def _safe_link_target(base, link_path, link_name):
+    if not link_name or link_name.startswith("/"):
+        return False
+    try:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        candidate = (link_path.parent / link_name).resolve()
+        candidate.relative_to(base.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _extract_zip(src, folder):
     with zipfile.ZipFile(src) as archive:
         for info in archive.infolist():
-            if info.is_dir():
-                continue
             target = _safe_member(folder, info.filename)
             if target is None:
                 continue
-            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if info.is_dir() or stat.S_ISDIR(mode):
+                target.mkdir(parents=True, exist_ok=True)
+                if mode & 0o777:
+                    os.chmod(target, mode & 0o777)
+                continue
+            if stat.S_ISLNK(mode):
+                link_name = archive.read(info).decode("utf-8", "surrogateescape")
+                if not _safe_link_target(folder, target, link_name):
+                    continue
+                if target.exists() or target.is_symlink():
+                    continue
+                os.symlink(link_name, target)
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(info) as reader, open(target, "wb") as writer:
                 shutil.copyfileobj(reader, writer)
+            if mode & 0o777:
+                os.chmod(target, mode & 0o777)
 
 
 def _extract_tar(src, folder):
+    hardlinks = []
     with tarfile.open(src, "r:*") as archive:
         for member in archive:
-            if not (member.isfile() or member.isdir()):
-                continue
             target = _safe_member(folder, member.name)
             if target is None:
                 continue
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
+                if member.mode & 0o777:
+                    os.chmod(target, member.mode & 0o777)
+                continue
+            if member.issym():
+                if not _safe_link_target(folder, target, member.linkname):
+                    continue
+                if target.exists() or target.is_symlink():
+                    continue
+                os.symlink(member.linkname, target)
+                continue
+            if member.islnk():
+                hardlinks.append((target, member.linkname))
+                continue
+            if not member.isfile():
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             reader = archive.extractfile(member)
@@ -988,6 +1128,36 @@ def _extract_tar(src, folder):
                 continue
             with reader, open(target, "wb") as writer:
                 shutil.copyfileobj(reader, writer)
+            if member.mode & 0o777:
+                os.chmod(target, member.mode & 0o777)
+    for target, link_name in hardlinks:
+        link_target = _safe_member(folder, link_name)
+        if link_target is None or not link_target.is_file():
+            continue
+        if target.exists() or target.is_symlink():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.link(link_target, target)
+
+
+def _zip_add(archive, path, arcname):
+    mode = path.lstat().st_mode
+    if stat.S_ISLNK(mode):
+        entry = zipfile.ZipInfo(arcname)
+        entry.create_system = 3
+        entry.external_attr = (mode & 0xFFFF) << 16
+        archive.writestr(entry, os.readlink(path))
+        return
+    if stat.S_ISDIR(mode):
+        entry = zipfile.ZipInfo(arcname.rstrip("/") + "/")
+        entry.create_system = 3
+        entry.external_attr = (mode & 0xFFFF) << 16
+        archive.writestr(entry, b"")
+        for child in sorted(path.iterdir(), key=lambda item: item.name):
+            _zip_add(archive, child, f"{arcname.rstrip('/')}/{child.name}")
+        return
+    if stat.S_ISREG(mode):
+        archive.write(path, arcname)
 
 
 def _pack_archive(content, target, output):
@@ -995,33 +1165,12 @@ def _pack_archive(content, target, output):
     if target == "zip":
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             for entry in entries:
-                if entry.is_symlink():
-                    continue
-                if entry.is_file():
-                    archive.write(entry, entry.name)
-                    continue
-                for root, dirs, files in os.walk(entry):
-                    dirs[:] = sorted(
-                        name for name in dirs if not (Path(root) / name).is_symlink()
-                    )
-                    for name in sorted(files):
-                        path = Path(root) / name
-                        if path.is_symlink():
-                            continue
-                        arcname = path.relative_to(content).as_posix()
-                        archive.write(path, arcname)
+                _zip_add(archive, entry, entry.name)
         return
     modes = {"tar": "w", "tgz": "w:gz", "tbz2": "w:bz2", "txz": "w:xz"}
     with tarfile.open(output, modes[target]) as archive:
         for entry in entries:
-            if entry.is_symlink():
-                continue
-            archive.add(
-                entry,
-                arcname=entry.name,
-                recursive=True,
-                filter=lambda info: None if (info.issym() or info.islnk()) else info,
-            )
+            archive.add(entry, arcname=entry.name, recursive=True)
 
 
 def convert_archive(src, target, kind):
@@ -1803,6 +1952,35 @@ def convert_email(src, target, kind):
     return [out]
 
 
+def _geo_number(value):
+    text = repr(float(value))
+    if text.endswith(".0"):
+        text = text[:-2]
+    return text
+
+
+def _geo_pair(value):
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return None
+    try:
+        lon = float(value[0])
+        lat = float(value[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lon) and math.isfinite(lat)):
+        return None
+    return [lon, lat]
+
+
+def _geo_pairs(values):
+    pairs = []
+    for value in values or []:
+        pair = _geo_pair(value)
+        if pair is not None:
+            pairs.append(pair)
+    return pairs
+
+
 def _geo_positions(value):
     if isinstance(value, (list, tuple)):
         if len(value) >= 2 and all(isinstance(item, (int, float)) for item in value[:2]):
@@ -1812,111 +1990,446 @@ def _geo_positions(value):
                 yield from _geo_positions(item)
 
 
+def _geo_geometry(value):
+    if not isinstance(value, dict):
+        return None
+    kind = value.get("type")
+    if kind == "Point":
+        pair = _geo_pair(value.get("coordinates"))
+        return {"type": "Point", "coordinates": pair} if pair else None
+    if kind == "LineString":
+        pairs = _geo_pairs(value.get("coordinates"))
+        return {"type": "LineString", "coordinates": pairs} if len(pairs) >= 2 else None
+    if kind == "Polygon":
+        rings = []
+        for ring in value.get("coordinates") or []:
+            pairs = _geo_pairs(ring)
+            if len(pairs) >= 3:
+                rings.append(pairs)
+        return {"type": "Polygon", "coordinates": rings} if rings else None
+    if kind == "MultiPoint":
+        pairs = _geo_pairs(value.get("coordinates"))
+        return {"type": "MultiPoint", "coordinates": pairs} if pairs else None
+    if kind == "MultiLineString":
+        lines = []
+        for line in value.get("coordinates") or []:
+            pairs = _geo_pairs(line)
+            if len(pairs) >= 2:
+                lines.append(pairs)
+        return {"type": "MultiLineString", "coordinates": lines} if lines else None
+    if kind == "MultiPolygon":
+        polygons = []
+        for polygon in value.get("coordinates") or []:
+            rings = []
+            for ring in polygon or []:
+                pairs = _geo_pairs(ring)
+                if len(pairs) >= 3:
+                    rings.append(pairs)
+            if rings:
+                polygons.append(rings)
+        return {"type": "MultiPolygon", "coordinates": polygons} if polygons else None
+    if kind == "GeometryCollection":
+        geometries = []
+        for item in value.get("geometries") or []:
+            geometry = _geo_geometry(item)
+            if geometry is not None:
+                geometries.append(geometry)
+        return {"type": "GeometryCollection", "geometries": geometries} if geometries else None
+    return None
+
+
+def _geo_geometry_points(geometry):
+    kind = geometry["type"]
+    if kind == "Point":
+        yield geometry["coordinates"]
+    elif kind == "MultiPoint":
+        yield from geometry["coordinates"]
+    elif kind == "LineString":
+        yield from geometry["coordinates"]
+    elif kind == "MultiLineString":
+        for line in geometry["coordinates"]:
+            yield from line
+    elif kind == "Polygon":
+        for ring in geometry["coordinates"]:
+            yield from ring
+    elif kind == "MultiPolygon":
+        for polygon in geometry["coordinates"]:
+            for ring in polygon:
+                yield from ring
+    elif kind == "GeometryCollection":
+        for child in geometry["geometries"]:
+            yield from _geo_geometry_points(child)
+
+
+def _kml_local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def _kml_coords(text):
+    points = []
+    for token in (text or "").split():
+        parts = token.split(",")
+        if len(parts) >= 2:
+            pair = _geo_pair([parts[0], parts[1]])
+            if pair is not None:
+                points.append(pair)
+    return points
+
+
+def _kml_coordinates(node):
+    for child in node.iter():
+        if _kml_local(child.tag) == "coordinates" and child.text:
+            return _kml_coords(child.text)
+    return []
+
+
+def _kml_geometry(node):
+    local = _kml_local(node.tag)
+    if local == "Point":
+        coords = _kml_coordinates(node)
+        return {"type": "Point", "coordinates": coords[0]} if coords else None
+    if local in ("LineString", "LinearRing"):
+        coords = _kml_coordinates(node)
+        return {"type": "LineString", "coordinates": coords} if len(coords) >= 2 else None
+    if local == "Polygon":
+        rings = []
+        for boundary in node:
+            if _kml_local(boundary.tag) not in ("outerBoundaryIs", "innerBoundaryIs"):
+                continue
+            coords = _kml_coordinates(boundary)
+            if len(coords) >= 3:
+                rings.append(coords)
+        return {"type": "Polygon", "coordinates": rings} if rings else None
+    if local == "MultiGeometry":
+        geometries = []
+        for child in node:
+            geometry = _kml_geometry(child)
+            if geometry is not None:
+                geometries.append(geometry)
+        return {"type": "GeometryCollection", "geometries": geometries} if geometries else None
+    return None
+
+
+def _kml_placemark_geometry(placemark):
+    for child in placemark:
+        if _kml_local(child.tag) in ("Point", "LineString", "LinearRing", "Polygon", "MultiGeometry"):
+            return _kml_geometry(child)
+    return None
+
+
+def _geo_features_geojson(data):
+    features = []
+    if isinstance(data, dict):
+        if data.get("type") == "FeatureCollection":
+            raw = data.get("features") or []
+        elif data.get("type") == "Feature":
+            raw = [data]
+        elif data.get("type") in ("Point", "LineString", "Polygon", "MultiPoint",
+                                  "MultiLineString", "MultiPolygon", "GeometryCollection"):
+            raw = [{"type": "Feature", "properties": {}, "geometry": data}]
+        else:
+            raw = []
+    else:
+        raw = []
+    for feature in raw:
+        if not isinstance(feature, dict):
+            continue
+        geometry = _geo_geometry(feature.get("geometry"))
+        if geometry is None:
+            continue
+        properties = feature.get("properties")
+        if not isinstance(properties, dict):
+            properties = {}
+        name = properties.get("name") or properties.get("title") or properties.get("NAME") or ""
+        features.append({"name": str(name), "properties": properties, "geometry": geometry})
+    return features
+
+
+def _geo_features_kml(src):
+    root = ET.fromstring(src.read_bytes())
+    features = []
+    for node in root.iter():
+        if _kml_local(node.tag) != "Placemark":
+            continue
+        name = ""
+        for child in node:
+            if _kml_local(child.tag) == "name" and child.text:
+                name = child.text.strip()
+                break
+        geometry = _kml_placemark_geometry(node)
+        if geometry is not None:
+            features.append({
+                "name": name,
+                "properties": {"name": name} if name else {},
+                "geometry": geometry,
+            })
+            continue
+        for child in node.iter():
+            if _kml_local(child.tag) == "coordinates" and child.text:
+                for point in _kml_coords(child.text):
+                    features.append({
+                        "name": name,
+                        "properties": {"name": name} if name else {},
+                        "geometry": {"type": "Point", "coordinates": point},
+                    })
+    if not features:
+        for node in root.iter():
+            if _kml_local(node.tag) == "coordinates" and node.text:
+                for point in _kml_coords(node.text):
+                    features.append({"name": "", "properties": {}, "geometry": {"type": "Point", "coordinates": point}})
+    return features
+
+
+def _gpx_name(node):
+    for child in node:
+        if _kml_local(child.tag) == "name" and child.text:
+            return child.text.strip()
+    return ""
+
+
+def _gpx_coord(node):
+    try:
+        lat = float(node.get("lat"))
+        lon = float(node.get("lon"))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lon) and math.isfinite(lat)):
+        return None
+    return [lon, lat]
+
+
+def _geo_features_gpx(src):
+    root = ET.fromstring(src.read_bytes())
+    features = []
+    for node in root.iter():
+        local = _kml_local(node.tag)
+        if local == "wpt":
+            point = _gpx_coord(node)
+            if point is not None:
+                name = _gpx_name(node)
+                features.append({
+                    "name": name,
+                    "properties": {"name": name} if name else {},
+                    "geometry": {"type": "Point", "coordinates": point},
+                })
+        elif local == "trk":
+            segments = []
+            for child in node:
+                if _kml_local(child.tag) != "trkseg":
+                    continue
+                points = []
+                for point_node in child:
+                    if _kml_local(point_node.tag) == "trkpt":
+                        point = _gpx_coord(point_node)
+                        if point is not None:
+                            points.append(point)
+                if len(points) >= 2:
+                    segments.append(points)
+            if not segments:
+                continue
+            geometry = (
+                {"type": "LineString", "coordinates": segments[0]}
+                if len(segments) == 1
+                else {"type": "MultiLineString", "coordinates": segments}
+            )
+            name = _gpx_name(node)
+            features.append({
+                "name": name,
+                "properties": {"name": name} if name else {},
+                "geometry": geometry,
+            })
+        elif local == "rte":
+            points = []
+            for child in node:
+                if _kml_local(child.tag) == "rtept":
+                    point = _gpx_coord(child)
+                    if point is not None:
+                        points.append(point)
+            if len(points) >= 2:
+                name = _gpx_name(node)
+                features.append({
+                    "name": name,
+                    "properties": {"name": name} if name else {},
+                    "geometry": {"type": "LineString", "coordinates": points},
+                })
+    return features
+
+
+def _geo_features_csv(src, ext):
+    delimiter = "\t" if ext == "tsv" else ","
+    rows = list(csv.reader(io.StringIO(src.read_bytes().decode("utf-8-sig")), delimiter=delimiter))
+    if not rows:
+        return []
+    header = [column.strip().lower() for column in rows[0]]
+    lon_index = next((i for i, column in enumerate(header) if column in ("lon", "lng", "longitude", "x")), -1)
+    lat_index = next((i for i, column in enumerate(header) if column in ("lat", "latitude", "y")), -1)
+    name_index = next((i for i, column in enumerate(header) if column in ("name", "title")), -1)
+    if lon_index < 0 or lat_index < 0:
+        raise ConversionError("failed", detail="CSV has no longitude/latitude columns")
+    features = []
+    for row in rows[1:]:
+        try:
+            lon = float(row[lon_index])
+            lat = float(row[lat_index])
+        except (ValueError, IndexError):
+            continue
+        if not (math.isfinite(lon) and math.isfinite(lat)):
+            continue
+        name = row[name_index].strip() if name_index >= 0 and name_index < len(row) else ""
+        features.append({
+            "name": name,
+            "properties": {"name": name} if name else {},
+            "geometry": {"type": "Point", "coordinates": [lon, lat]},
+        })
+    return features
+
+
+def _geo_read_features(src, ext):
+    if ext == "geojson":
+        return _geo_features_geojson(json.loads(src.read_bytes().decode("utf-8-sig")))
+    if ext == "kml":
+        return _geo_features_kml(src)
+    if ext == "gpx":
+        return _geo_features_gpx(src)
+    if ext in ("csv", "tsv"):
+        return _geo_features_csv(src, ext)
+    raise ConversionError("unsupported")
+
+
 def _geo_read_points(src, ext):
     points = []
-    if ext == "geojson":
-        data = json.loads(src.read_bytes().decode("utf-8-sig"))
-        features = data.get("features") if isinstance(data, dict) else []
-        if not features and isinstance(data, dict) and data.get("type") == "Feature":
-            features = [data]
-        for feature in features or []:
-            if not isinstance(feature, dict):
+    for feature in _geo_read_features(src, ext):
+        for lon, lat in _geo_geometry_points(feature["geometry"]):
+            points.append({"name": feature["name"], "lon": lon, "lat": lat})
+    return points
+
+
+def _geo_coords_text(points):
+    return " ".join(f"{_geo_number(lon)},{_geo_number(lat)},0" for lon, lat in points)
+
+
+def _kml_geometry_text(geometry):
+    kind = geometry["type"]
+    if kind == "Point":
+        return f"<Point><coordinates>{_geo_coords_text([geometry['coordinates']])}</coordinates></Point>"
+    if kind == "LineString":
+        return f"<LineString><coordinates>{_geo_coords_text(geometry['coordinates'])}</coordinates></LineString>"
+    if kind == "Polygon":
+        rings = []
+        for index, ring in enumerate(geometry["coordinates"]):
+            tag = "outerBoundaryIs" if index == 0 else "innerBoundaryIs"
+            rings.append(
+                f"<{tag}><LinearRing><coordinates>{_geo_coords_text(ring)}</coordinates></LinearRing></{tag}>"
+            )
+        return f"<Polygon>{''.join(rings)}</Polygon>"
+    if kind == "MultiPoint":
+        return "<MultiGeometry>" + "".join(
+            f"<Point><coordinates>{_geo_coords_text([point])}</coordinates></Point>"
+            for point in geometry["coordinates"]
+        ) + "</MultiGeometry>"
+    if kind == "MultiLineString":
+        return "<MultiGeometry>" + "".join(
+            f"<LineString><coordinates>{_geo_coords_text(line)}</coordinates></LineString>"
+            for line in geometry["coordinates"]
+        ) + "</MultiGeometry>"
+    if kind == "MultiPolygon":
+        return "<MultiGeometry>" + "".join(
+            _kml_geometry_text({"type": "Polygon", "coordinates": polygon})
+            for polygon in geometry["coordinates"]
+        ) + "</MultiGeometry>"
+    if kind == "GeometryCollection":
+        return "<MultiGeometry>" + "".join(
+            _kml_geometry_text(child) for child in geometry["geometries"]
+        ) + "</MultiGeometry>"
+    raise ConversionError("bad_target")
+
+
+def _xml_name(name):
+    return f"<name>{html.escape(name)}</name>" if name else ""
+
+
+def _gpx_parts(feature, name):
+    geometry = feature["geometry"]
+    kind = geometry["type"]
+    text = _xml_name(name)
+    if kind == "Point":
+        lon, lat = geometry["coordinates"]
+        return [f'<wpt lat="{_geo_number(lat)}" lon="{_geo_number(lon)}">{text}</wpt>']
+    if kind == "MultiPoint":
+        return [
+            f'<wpt lat="{_geo_number(lat)}" lon="{_geo_number(lon)}">{text}</wpt>'
+            for lon, lat in geometry["coordinates"]
+        ]
+    if kind in ("LineString", "MultiLineString", "Polygon", "MultiPolygon"):
+        if kind == "LineString":
+            lines = [geometry["coordinates"]]
+        elif kind == "MultiLineString":
+            lines = geometry["coordinates"]
+        elif kind == "Polygon":
+            lines = [geometry["coordinates"][0]]
+        else:
+            lines = [polygon[0] for polygon in geometry["coordinates"] if polygon]
+        segments = []
+        for line in lines:
+            if len(line) < 2:
                 continue
-            properties = feature.get("properties") or {}
-            name = str(properties.get("name") or properties.get("title") or properties.get("NAME") or "")
-            geometry = feature.get("geometry") or {}
-            for lon, lat in _geo_positions(geometry.get("coordinates")):
-                points.append({"name": name, "lon": lon, "lat": lat})
+            points = "".join(
+                f'<trkpt lat="{_geo_number(lat)}" lon="{_geo_number(lon)}"/>'
+                for lon, lat in line
+            )
+            segments.append(f"<trkseg>{points}</trkseg>")
+        if not segments:
+            return []
+        return [f"<trk>{text}{''.join(segments)}</trk>"]
+    if kind == "GeometryCollection":
+        parts = []
+        for child in geometry["geometries"]:
+            parts.extend(_gpx_parts({"geometry": child}, name))
+        return parts
+    raise ConversionError("bad_target")
+
+
+def _geo_points_only(feature):
+    geometry = feature["geometry"]
+    kind = geometry["type"]
+    if kind == "Point":
+        return [geometry["coordinates"]]
+    if kind == "MultiPoint":
+        return geometry["coordinates"]
+    if kind == "GeometryCollection":
+        points = []
+        for child in geometry["geometries"]:
+            points.extend(_geo_points_only({"geometry": child}))
         return points
-    if ext == "kml":
-        root = ET.fromstring(src.read_bytes())
-        for node in root.iter():
-            if node.tag.rsplit("}", 1)[-1] != "Placemark":
-                continue
-            name = ""
-            for child in node.iter():
-                if child.tag.rsplit("}", 1)[-1] == "name" and child.text:
-                    name = child.text.strip()
-                    break
-            for child in node.iter():
-                if child.tag.rsplit("}", 1)[-1] != "coordinates" or not child.text:
-                    continue
-                for token in child.text.split():
-                    values = token.split(",")
-                    if len(values) >= 2:
-                        try:
-                            points.append({"name": name, "lon": float(values[0]), "lat": float(values[1])})
-                        except ValueError:
-                            pass
-        return points
-    if ext == "gpx":
-        root = ET.fromstring(src.read_bytes())
-        for node in root.iter():
-            local = node.tag.rsplit("}", 1)[-1]
-            if local not in ("wpt", "trkpt", "rtept"):
-                continue
-            try:
-                lat = float(node.get("lat"))
-                lon = float(node.get("lon"))
-            except (TypeError, ValueError):
-                continue
-            name = ""
-            for child in node:
-                if child.tag.rsplit("}", 1)[-1] == "name" and child.text:
-                    name = child.text.strip()
-                    break
-            points.append({"name": name, "lon": lon, "lat": lat})
-        return points
-    if ext in ("csv", "tsv"):
-        delimiter = "\t" if ext == "tsv" else ","
-        rows = list(csv.reader(io.StringIO(src.read_bytes().decode("utf-8-sig")), delimiter=delimiter))
-        if not rows:
-            return points
-        header = [column.strip().lower() for column in rows[0]]
-        lon_index = next((i for i, column in enumerate(header) if column in ("lon", "lng", "longitude", "x")), -1)
-        lat_index = next((i for i, column in enumerate(header) if column in ("lat", "latitude", "y")), -1)
-        name_index = next((i for i, column in enumerate(header) if column in ("name", "title")), -1)
-        if lon_index < 0 or lat_index < 0:
-            raise ConversionError("failed", detail="CSV has no longitude/latitude columns")
-        for row in rows[1:]:
-            try:
-                points.append({
-                    "name": row[name_index].strip() if name_index >= 0 and name_index < len(row) else "",
-                    "lon": float(row[lon_index]),
-                    "lat": float(row[lat_index]),
-                })
-            except (ValueError, IndexError):
-                continue
-        return points
-    raise ConversionError("unsupported")
+    raise ConversionError("bad_target")
 
 
 def convert_geo(src, target, kind):
     ext = source_ext(src)
     try:
-        points = _geo_read_points(src, ext)
+        features = _geo_read_features(src, ext)
     except (ET.ParseError, json.JSONDecodeError) as error:
         raise ConversionError("failed", detail=str(error))
     out = allocate_outputs(src, target, 1)[0]
     if target == "geojson":
-        payload = {
-            "type": "FeatureCollection",
-            "features": [
-                {
-                    "type": "Feature",
-                    "properties": {"name": point["name"]} if point["name"] else {},
-                    "geometry": {"type": "Point", "coordinates": [point["lon"], point["lat"]]},
-                }
-                for point in points
-            ],
-        }
+        payload_features = []
+        for feature in features:
+            properties = dict(feature.get("properties") or {})
+            if feature.get("name") and "name" not in properties:
+                properties["name"] = feature["name"]
+            payload_features.append({
+                "type": "Feature",
+                "properties": properties,
+                "geometry": feature["geometry"],
+            })
+        payload = {"type": "FeatureCollection", "features": payload_features}
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     elif target == "kml":
         placemarks = []
-        for point in points:
-            name = f"<name>{html.escape(point['name'])}</name>" if point["name"] else ""
+        for feature in features:
             placemarks.append(
-                f"<Placemark>{name}<Point><coordinates>{point['lon']:g},{point['lat']:g},0</coordinates></Point></Placemark>"
+                f"<Placemark>{_xml_name(feature.get('name') or '')}"
+                f"{_kml_geometry_text(feature['geometry'])}</Placemark>"
             )
         out.write_text(
             '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -1926,9 +2439,8 @@ def convert_geo(src, target, kind):
         )
     elif target == "gpx":
         waypoints = []
-        for point in points:
-            name = f"<name>{html.escape(point['name'])}</name>" if point["name"] else ""
-            waypoints.append(f'<wpt lat="{point["lat"]:g}" lon="{point["lon"]:g}">{name}</wpt>')
+        for feature in features:
+            waypoints.extend(_gpx_parts(feature, feature.get("name") or ""))
         out.write_text(
             '<?xml version="1.0" encoding="utf-8"?>\n'
             '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
@@ -1939,8 +2451,9 @@ def convert_geo(src, target, kind):
         buffer = io.StringIO()
         writer = csv.writer(buffer, delimiter="\t" if target == "tsv" else ",", lineterminator="\n")
         writer.writerow(["name", "longitude", "latitude"])
-        for point in points:
-            writer.writerow([point["name"], f"{point['lon']:g}", f"{point['lat']:g}"])
+        for feature in features:
+            for lon, lat in _geo_points_only(feature):
+                writer.writerow([feature.get("name") or "", _geo_number(lon), _geo_number(lat)])
         out.write_text(buffer.getvalue(), encoding="utf-8")
     return [out]
 

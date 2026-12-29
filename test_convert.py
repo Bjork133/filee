@@ -44,6 +44,11 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(convert.target_engine("text", "html", "md"), "markdown")
         self.assertIn({"to": "webp", "engine": "magick"}, data["targets"]["image"])
         self.assertIn({"to": "avif", "engine": "magick"}, data["targets"]["image"])
+        image_targets = {entry["to"] for entry in data["targets"]["image"]}
+        for unsupported in ("icns", "apng", "xcf", "kra", "ora", "pdn", "vtf", "blp", "ilbm"):
+            self.assertNotIn(unsupported, image_targets)
+        geo_ext_targets = {entry["to"] for entry in data["targetsByExt"]["geojson"]}
+        self.assertEqual(geo_ext_targets, {"geojson", "kml", "gpx"})
         self.assertIn({"to": "png", "engine": "pdftocairo"}, data["targets"]["pdf"])
         self.assertIn({"to": "tiff", "engine": "pdftocairo"}, data["targets"]["pdf"])
         pdf_targets = [entry["to"] for entry in data["targets"]["pdf"]]
@@ -182,6 +187,32 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(bz2.open(result["outputs"][0], "rb").read(), b"compress me\n")
 
 
+    def test_archive_keeps_links_and_executable_mode(self):
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            src = folder / "pack.tar.gz"
+            with tempfile.TemporaryDirectory() as content_temp:
+                content = Path(content_temp)
+                script = content / "run.sh"
+                script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+                script.chmod(0o755)
+                os.symlink("run.sh", content / "link")
+                os.link(script, content / "hard")
+                with tarfile.open(src, "w:gz") as archive:
+                    for entry in sorted(content.iterdir()):
+                        archive.add(entry, arcname=entry.name)
+            result = convert.convert_file(src, "txz")
+            self.assertTrue(result["ok"], result)
+            with tarfile.open(result["outputs"][0], "r:xz") as archive:
+                members = {member.name: member for member in archive.getmembers()}
+                self.assertEqual(members["run.sh"].mode & 0o777, 0o755)
+                self.assertTrue(members["link"].issym())
+                self.assertEqual(members["link"].linkname, "run.sh")
+                self.assertTrue(any(member.islnk() for member in members.values()))
+
+
 class MarkdownTest(unittest.TestCase):
     def test_markdown_to_html_and_text(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -269,6 +300,38 @@ class GeoTest(unittest.TestCase):
             table = convert.convert_file(src, "csv")
             self.assertTrue(table["ok"], table)
             self.assertIn("A,10,20", Path(table["outputs"][0]).read_text(encoding="utf-8"))
+
+
+class GeoShapesTest(unittest.TestCase):
+    def test_full_precision_and_shapes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / "shapes.geojson"
+            src.write_text(
+                json.dumps({"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "properties": {"name": "A"},
+                     "geometry": {"type": "Point", "coordinates": [113.404954, 47.123456]}},
+                    {"type": "Feature", "properties": {"name": "L"},
+                     "geometry": {"type": "LineString",
+                                  "coordinates": [[10.1234567, 20.7654321], [10.2, 20.3]]}},
+                    {"type": "Feature", "properties": {"name": "P"},
+                     "geometry": {"type": "Polygon",
+                                  "coordinates": [[[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]]}},
+                ]}),
+                encoding="utf-8",
+            )
+            kml = convert.convert_file(src, "kml")
+            self.assertTrue(kml["ok"], kml)
+            body = Path(kml["outputs"][0]).read_text(encoding="utf-8")
+            self.assertIn("113.404954,47.123456,0", body)
+            self.assertIn("<LineString><coordinates>", body)
+            self.assertIn("<Polygon>", body)
+            back = convert.convert_file(Path(kml["outputs"][0]), "geojson")
+            self.assertTrue(back["ok"], back)
+            payload = json.loads(Path(back["outputs"][0]).read_text(encoding="utf-8"))
+            kinds = [feature["geometry"]["type"] for feature in payload["features"]]
+            self.assertEqual(kinds, ["Point", "LineString", "Polygon"])
+            lost = convert.convert_file(src, "csv")
+            self.assertFalse(lost["ok"])
 
 
 class DataTest(unittest.TestCase):
@@ -372,6 +435,23 @@ class MagickTest(unittest.TestCase):
             out = Path(result["outputs"][0])
             self.assertEqual(out.parent, src.parent)
             self.assertTrue(out.read_bytes().startswith(b"\xff\xd8"))
+
+    def test_multiframe_output_does_not_overwrite(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            src = folder / "clip.gif"
+            subprocess.run(
+                ["magick", "-size", "8x8", "xc:red", "-size", "8x8", "xc:blue", "-delay", "10", str(src)],
+                check=True,
+            )
+            existing = folder / "clip-0.png"
+            existing.write_bytes(b"keep")
+            result = convert.convert_file(src, "png")
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(existing.read_bytes(), b"keep")
+            self.assertEqual(len(result["outputs"]), 2)
+            for output in result["outputs"]:
+                self.assertTrue(Path(output).is_file())
 
 
 @unittest.skipUnless(convert.find_engine("ffmpeg"), "FFmpeg not installed")

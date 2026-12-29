@@ -1,13 +1,10 @@
 import QtQuick
 import Quickshell
+import Quickshell.Wayland
 import qs.sdk
 
 PluginWindow {
     id: root
-
-    mask: Region {
-        item: inputArea
-    }
 
     readonly property var main: plugin ? plugin.main : null
     readonly property var allTargets: main ? main.ringTargets : []
@@ -53,9 +50,15 @@ PluginWindow {
         const step = Math.PI * 2 / n;
         return Math.min(plugin.s(64), formatRingMid * step * 0.72);
     }
+    readonly property real formatThickness: formatBand * (0.5 + 0.5 * expand)
     readonly property real centerRadius: layered
         ? groupRingMid - groupBand / 2 - plugin.s(14)
         : collapsedMid - singleBand / 2 - plugin.s(14)
+    readonly property real hitRadius: Math.max(
+        collapsedMid + Math.max(singleBand, plugin.s(96)) / 2,
+        expandedGroupMid + plugin.s(46) / 2,
+        expandedFormatMid + plugin.s(64) / 2
+    ) + plugin.s(16)
     readonly property string themeSignature: [
         plugin.theme.base, plugin.theme.mantle, plugin.theme.crust,
         plugin.theme.surface0, plugin.theme.surface1, plugin.theme.surface2,
@@ -66,44 +69,16 @@ PluginWindow {
 
     layer: "overlay"
     exclusiveZone: -1
+    keyboardFocus: true
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
     anchors {
         top: true
         bottom: true
         left: true
         right: true
     }
-
-    function parsePaths(urls, text) {
-        const paths = [];
-        if (urls && urls.length > 0) {
-            for (let i = 0; i < urls.length; i++) {
-                const raw = String(urls[i]);
-                if (!raw.startsWith("file://")) continue;
-                try {
-                    paths.push(decodeURIComponent(raw.substring(7)));
-                } catch (error) {
-                    // Ignore malformed URLs.
-                }
-            }
-        }
-        if (paths.length === 0 && text) {
-            for (const line of String(text).split("\n")) {
-                const trimmed = line.trim();
-                if (trimmed.startsWith("/")) paths.push(trimmed);
-            }
-        }
-        return paths;
-    }
-
-    function acceptDrag(drag) {
-        if (typeof drag.acceptProposedAction === "function") drag.acceptProposedAction();
-        else if (typeof drag.accept === "function") drag.accept();
-        drag.accepted = true;
-    }
-
-    function updateDrag(drag) {
-        const paths = parsePaths(drag.urls, drag.text);
-        if (paths.length > 0 && root.main) root.main.setRingPaths(paths);
+    mask: Region {
+        item: maskArea
     }
 
     function groupLabel(index) {
@@ -123,21 +98,36 @@ PluginWindow {
             root.collapse();
             return;
         }
+        const wasOpen = root.selectedGroup >= 0 && root.expand > 0.5;
         root.closing = false;
         root.selectedGroup = index;
-        root.expand = 0;
         root.hoverKind = 0;
         root.hoverIndex = -1;
+        if (wasOpen) {
+            expandAnim.stop();
+            root.expand = 1;
+            ringCanvas.requestPaint();
+            return;
+        }
+        root.expand = 0;
         expandAnim.to = 1;
         expandAnim.restart();
         ringCanvas.requestPaint();
     }
 
     function collapse() {
-        if (root.selectedGroup < 0) return;
+        if (root.selectedGroup < 0 || root.closing) return;
         root.closing = true;
         expandAnim.to = 0;
         expandAnim.restart();
+    }
+
+    function dismiss() {
+        if (root.layered && root.selectedGroup >= 0 && !root.closing) {
+            root.collapse();
+            return;
+        }
+        plugin.windows.close("ring");
     }
 
     function hitTest(x, y) {
@@ -146,14 +136,14 @@ PluginWindow {
         const dx = x - cx;
         const dy = y - cy;
         const dist = Math.sqrt(dx * dx + dy * dy);
-        if (allTargets.length === 0 || dist <= root.centerRadius) {
+        if (root.allTargets.length === 0 || dist <= root.centerRadius) {
             return { "kind": 0, "index": -1 };
         }
         let angle = Math.atan2(dy, dx) + Math.PI / 2;
         if (angle < 0) angle += Math.PI * 2;
 
         if (!root.layered) {
-            const n = Math.max(1, allTargets.length);
+            const n = Math.max(1, root.allTargets.length);
             const step = Math.PI * 2 / n;
             const inner = root.collapsedMid - root.singleBand / 2;
             const outer = root.collapsedMid + root.singleBand / 2;
@@ -167,8 +157,8 @@ PluginWindow {
         if (root.selectedGroup >= 0 && root.expand > 0.35) {
             const n = Math.max(1, root.activeTargets.length);
             const step = Math.PI * 2 / n;
-            const inner = root.formatRingMid - root.formatBand / 2;
-            const outer = root.formatRingMid + root.formatBand / 2;
+            const inner = root.formatRingMid - root.formatThickness / 2;
+            const outer = root.formatRingMid + root.formatThickness / 2;
             if (root.expand > 0.65 && dist >= inner && dist <= outer) {
                 return {
                     "kind": 2,
@@ -198,7 +188,7 @@ PluginWindow {
     }
 
     function formatMidAngle(index) {
-        const n = Math.max(1, allTargets.length);
+        const n = Math.max(1, root.allTargets.length);
         return -Math.PI / 2 + (index + 0.5) * (Math.PI * 2 / n);
     }
 
@@ -219,6 +209,19 @@ PluginWindow {
         if (degrees > 90) degrees -= 180;
         if (degrees < -90) degrees += 180;
         return degrees;
+    }
+
+    function convertTarget(index) {
+        if (index < 0 || index >= root.activeTargets.length || !root.main) return;
+        const target = root.activeTargets[index];
+        const paths = root.main.ringPaths.map(entry => entry.path);
+        if (paths.length > 0 && root.main.convertRing(paths, target)) {
+            plugin.windows.close("ring");
+            return;
+        }
+        if (root.main.busy) {
+            plugin.notify(plugin.t("title", "Filee"), plugin.t("busy", "A conversion is already running"));
+        }
     }
 
     readonly property string centerTitle: {
@@ -249,20 +252,28 @@ PluginWindow {
         if (notice !== "") return notice;
         if (allTargets.length === 0) return "";
         if (!layered) {
-            if (hoverKind === 2 && hoverIndex >= 0) return plugin.t("click_to_convert", "Click to convert");
+            if (hoverKind === 2 && hoverIndex >= 0 && hoverIndex < allTargets.length) {
+                return plugin.t("click_to_convert", "Click to convert");
+            }
             return plugin.t("pick_format", "Pick a format");
         }
         if (hoverKind === 2) return plugin.t("click_to_convert", "Click to convert");
         if (hoverKind === 1) {
             if (selectedGroup >= 0 && hoverIndex === selectedGroup) {
-                return plugin.t("collapse_hint", "Click again to go back to groups");
+                return plugin.t("collapse_hint", "Click again to go back");
             }
-            return plugin.t("group_hint", "Click to open this group");
+            return plugin.t("group_hint", "Open this group");
         }
         if (selectedGroup >= 0) {
             return plugin.t("n_formats", "{n} formats").replace("{n}", activeTargets.length);
         }
         return plugin.t("pick_group", "Pick a group");
+    }
+
+    Shortcut {
+        sequence: "Escape"
+        context: Qt.WindowShortcut
+        onActivated: root.dismiss()
     }
 
     NumberAnimation {
@@ -303,6 +314,14 @@ PluginWindow {
         id: surface
 
         anchors.fill: parent
+
+        Item {
+            id: maskArea
+
+            anchors.centerIn: parent
+            width: root.hitRadius * 2
+            height: root.hitRadius * 2
+        }
 
         Canvas {
             id: ringCanvas
@@ -384,8 +403,7 @@ PluginWindow {
                             const finalAngle = -Math.PI / 2 + (i + 0.5) * step;
                             const angle = origin + (finalAngle - origin) * root.expand;
                             const hot = root.hoverKind === 2 && root.hoverIndex === i;
-                            const thickness = root.formatBand * (0.5 + 0.5 * root.expand);
-                            band(root.formatRingMid, thickness, angle, step,
+                            band(root.formatRingMid, root.formatThickness, angle, step,
                                 hot ? plugin.theme.mauve : plugin.theme.surface1);
                         }
                         ctx.restore();
@@ -566,58 +584,19 @@ PluginWindow {
                 root.updateHover(mouse.x, mouse.y);
                 const hit = root.hitTest(mouse.x, mouse.y);
                 if (mouse.button === Qt.RightButton) {
-                    if (root.layered && root.selectedGroup >= 0) root.collapse();
-                    else plugin.windows.close("ring");
+                    root.dismiss();
                     return;
                 }
                 if (hit.kind === 1) {
                     root.chooseGroup(hit.index);
                     return;
                 }
-                if (hit.kind === 2 && hit.index >= 0 && hit.index < root.activeTargets.length
-                        && root.main && root.main.ringPaths.length > 0) {
-                    root.main.convertRing(root.main.ringPaths.map(entry => entry.path), root.activeTargets[hit.index]);
-                    plugin.windows.close("ring");
+                if (hit.kind === 2 && hit.index >= 0) {
+                    root.convertTarget(hit.index);
                     return;
                 }
                 if (root.layered && root.selectedGroup >= 0) root.collapse();
                 else plugin.windows.close("ring");
-            }
-        }
-
-        DropArea {
-            anchors.fill: parent
-
-            onEntered: function(drag) {
-                root.updateDrag(drag);
-                root.updateHover(drag.x, drag.y);
-                root.acceptDrag(drag);
-            }
-
-            onPositionChanged: function(drag) {
-                root.updateDrag(drag);
-                root.updateHover(drag.x, drag.y);
-            }
-
-            onExited: {
-                root.hoverKind = 0;
-                root.hoverIndex = -1;
-            }
-
-            onDropped: function(drop) {
-                root.updateDrag(drop);
-                root.updateHover(drop.x, drop.y);
-                const paths = root.parsePaths(drop.urls, drop.text);
-                const hit = root.hitTest(drop.x, drop.y);
-                if (hit.kind === 1) root.chooseGroup(hit.index);
-                else if (hit.kind === 2 && hit.index >= 0 && hit.index < root.activeTargets.length
-                        && paths.length > 0 && root.main) {
-                    root.main.convertRing(paths, root.activeTargets[hit.index]);
-                    plugin.windows.close("ring");
-                }
-                if (typeof drop.acceptProposedAction === "function") drop.acceptProposedAction();
-                else if (typeof drop.accept === "function") drop.accept();
-                drop.accepted = true;
             }
         }
     }

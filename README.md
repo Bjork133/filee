@@ -66,9 +66,11 @@ Then add **Filee** to the bar in **Settings → Bar → General**, or use it fro
 - Drop files onto the popup, or press **Choose files** / **Add files** to pick them with the shell's file
   picker. Files of the same type can be converted together.
 - To open the format ring from a file manager, select one or more files and either double-tap **Ctrl**
-  quickly or press **Super+Alt+C**. The ring opens in the centre of the screen; pick a format and
-  click it to convert. This asks the focused file manager to copy its selection with Ctrl+C and reads
-  the copied `text/uri-list`, so the selection ends up in your clipboard.
+  quickly or press **Super+Alt+C**. Both shortcuts are settings (double-tap is on by default,
+  Super+Alt+C is off by default) and only act while a file manager is focused. The ring opens in the
+  centre of the screen; pick a format and click it to convert. This asks the focused file manager to
+  copy its selection with Ctrl+C and reads the copied `text/uri-list`, so the selection ends up in your
+  clipboard.
 - When a file has more than 7 targets, the ring first shows **groups** as round slices; click a group
   and its formats grow out as a second layer around it. Click another group to switch, click the
   selected group again or right-click to go back to the groups, and use the mouse wheel while
@@ -103,7 +105,7 @@ If the popup is closed when a batch finishes, a notification reports the saved p
 | E-mail | EML, MHT/MHTML, MSG, PST | HTML, TXT, ZIP |
 | Subtitles | SRT, VTT, ASS, SSA, LRC, SMI, TTML, SUB, KRC | SRT, VTT, ASS, SSA, LRC, SMI, TTML, SUB, TXT |
 | Fonts | TTF, OTF, WOFF, WOFF2, EOT, TTC | TTF, WOFF, WOFF2 |
-| Geospatial | GeoJSON, KML, GPX, CSV, TSV | GeoJSON, KML, GPX, CSV, TSV |
+| Geospatial | GeoJSON, KML, GPX, CSV, TSV | GeoJSON, KML, GPX (CSV/TSV for point data only) |
 | Data | JSON, JSONL, NDJSON | JSON, JSONL, CSV, TSV, TXT |
 | 3D models | GLB, glTF, STL, OBJ, 3MF, PLY, SMD (FBX, 3DS, MDL readable in Filee, not yet here) | GLB, glTF, STL, OBJ, 3MF, PLY, SMD, PNG, JPG |
 | CAD | DXF (DWG needs LibreDWG) | SVG, PDF, PNG, JPG |
@@ -124,18 +126,19 @@ If the popup is closed when a batch finishes, a notification reports the saved p
 - It asks for the `exec` and `clipboard` permissions: `exec` runs `python3` with `convert.py` and
   `wl-paste`; `clipboard` is requested because the ring reads the file manager selection from the
   clipboard.
-- It runs one bundled `python3` process per conversion batch; `convert.py` starts the chosen engine
-  directly (no shell) and writes its output next to the source.
+- It runs one bundled `python3` process per file; `convert.py` starts the chosen engine directly
+  (no shell) and writes its output next to the source.
 - It does not use the internet and uploads nothing.
 - Temporary LibreOffice profiles and intermediate files live in a temporary folder that is removed after
   each conversion.
 - Dropping files onto the popup depends on the compositor passing drag-and-drop to layer surfaces. If
   drops do not arrive, use **Choose files**.
-- The double-Ctrl and Super+Alt+C triggers are installed into Hyprland's Lua runtime while the plugin
-  is loaded. They work in common file managers (`nautilus`, `dolphin`, `thunar`, `nemo`, `pcmanfm`,
-  `caja`, `krusader`, `doublecmd`, `spacefm`, `io.elementary.files`) that copy the selection with Ctrl+C.
-  The ring reads files from the clipboard; clicking a slice starts conversion. The hook is removed when
-  the plugin is unloaded or disabled, and nothing is written to Hyprland's configuration files.
+- The double-tap Ctrl and Super+Alt+C triggers are settings, installed into Hyprland's Lua runtime
+  while the plugin is loaded. They only fire when the focused window is one of the supported file
+  managers (`nautilus`, `dolphin`, `thunar`, `nemo`, `pcmanfm`, `caja`, `krusader`, `doublecmd`,
+  `spacefm`, `io.elementary.files`) that copy the selection with Ctrl+C. The ring reads files from the
+  clipboard; clicking a slice starts conversion. The hook is removed when the plugin is unloaded or
+  disabled, and nothing is written to Hyprland's configuration files.
 
 ## Limitations
 

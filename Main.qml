@@ -6,33 +6,6 @@ PluginMain {
 
     readonly property string script: plugin ? plugin.path + "/convert.py" : ""
     readonly property bool allowed: plugin !== null && plugin.permissions.has("exec")
-
-    property bool ready: false
-    property bool probing: false
-    property string probeError: ""
-    property var catalog: ({ "kinds": {}, "targets": {}, "engines": {}, "labels": {} })
-
-    property var files: []
-    property var pendingPaths: []
-    property string notice: ""
-
-    property var availableTargets: []
-    property string targetNotice: ""
-
-    property var ringPaths: []
-    property var ringTargets: []
-    property string ringNotice: ""
-    property string ringSignature: ""
-
-    property var jobs: []
-    property var queue: []
-    property int nextJob: 0
-    property bool busy: false
-    property int jobSerial: 0
-    property bool popupShown: false
-    property var pickerScreen: null
-    property bool hyprHookInstalled: false
-
     readonly property var errorFallbacks: ({
         "no_python": "python3 is not installed",
         "driver": "The converter could not be started",
@@ -45,17 +18,76 @@ PluginMain {
         "no_output": "The converter produced no file",
         "failed": "Conversion failed"
     })
+    readonly property var extAliases: ({
+        "jpeg": "jpg", "jpe": "jpg", "jfif": "jpg", "jif": "jpg", "insp": "jpg",
+        "tif": "tiff",
+        "heif": "heic", "hif": "heic",
+        "j2k": "jp2", "jpf": "jp2", "jpx": "jp2",
+        "htm": "html", "xhtml": "html",
+        "aif": "aiff", "aifc": "aiff",
+        "oga": "ogg",
+        "qt": "mov", "quicktime": "mov",
+        "mpg4": "mp4", "mpeg": "mpg", "mpe": "mpg",
+        "3gpp": "3gp",
+        "264": "h264", "265": "h265", "hevc": "h265"
+    })
+
+    property bool ready: false
+    property bool probing: false
+    property string probeError: ""
+    property var catalog: ({ "kinds": {}, "targets": {}, "targetsByExt": {}, "engines": {}, "labels": {} })
+
+    property var ringPaths: []
+    property var ringTargets: []
+    property string ringNotice: ""
+    property string ringSignature: ""
+
+    property var jobs: []
+    property var queue: []
+    property int nextJob: 0
+    property bool busy: false
+    property int jobSerial: 0
+    property int batchSerial: 0
+    property int probeSerial: 0
+    property int selectionSerial: 0
+
+    property bool hyprHookInstalled: false
+    property bool hyprHookPending: false
+    property bool hyprHookReinstall: false
+    property int hyprHookSerial: 0
+
+    readonly property var savedSettings: plugin ? plugin.settings : ({})
+    readonly property bool doubleTapEnabled: {
+        root.savedSettings;
+        return plugin ? plugin.setting("double_tap", true) === true : true;
+    }
+    readonly property bool superAltCEnabled: {
+        root.savedSettings;
+        return plugin ? plugin.setting("super_alt_c", false) === true : false;
+    }
+
+    function own(map, key) {
+        return map !== null && map !== undefined && Object.prototype.hasOwnProperty.call(map, key);
+    }
+
+    function fallbackFor(code) {
+        return root.own(root.errorFallbacks, code) ? root.errorFallbacks[code] : root.errorFallbacks.failed;
+    }
 
     function probe() {
-        if (!allowed || probing) return;
-        probing = true;
-        probeError = "";
-        const started = plugin.exec(["python3", "-I", script, "catalog"], (code, out, err) => {
-            probing = false;
+        if (!root.allowed || root.probing) return;
+        root.probing = true;
+        root.probeError = "";
+        root.refreshRingTargets();
+        const serial = ++root.probeSerial;
+        const started = plugin.exec(["python3", "-I", root.script, "catalog"], (code, out, err) => {
+            if (serial !== root.probeSerial || !root.allowed) return;
             if (code !== 0) {
-                ready = false;
-                probeError = code === -1 ? "no_python" : "driver";
-                if (err) plugin.log.warn("catalog: " + err.trim());
+                root.probing = false;
+                root.ready = false;
+                root.probeError = code === -1 ? "no_python" : "driver";
+                if (err) plugin.log.warn("catalog: " + String(err).trim());
+                root.refreshRingTargets();
                 return;
             }
             try {
@@ -63,94 +95,90 @@ PluginMain {
                 if (!data || typeof data !== "object" || !data.kinds || !data.targets) {
                     throw new Error("bad catalog");
                 }
-                catalog = data;
-                ready = true;
-                probeError = "";
+                root.catalog = data;
+                root.ready = true;
+                root.probeError = "";
             } catch (error) {
-                ready = false;
-                probeError = "driver";
+                root.ready = false;
+                root.probeError = "driver";
                 plugin.log.warn("catalog parse: " + error);
-                return;
             }
-            if (pendingPaths.length > 0) {
-                const pending = pendingPaths;
-                pendingPaths = [];
-                addFiles(pending);
-            }
+            root.probing = false;
+            root.refreshRingTargets();
         });
-        if (started === false) {
-            probing = false;
-            probeError = "blocked";
+        if (started === false && serial === root.probeSerial) {
+            root.probing = false;
+            root.probeError = "blocked";
+            root.refreshRingTargets();
         }
     }
 
     function extensionOf(name) {
-        const lower = name.toLowerCase();
+        const lower = String(name).toLowerCase();
         for (const pair of [[".tar.gz", "tgz"], [".tar.bz2", "tbz2"], [".tar.xz", "txz"], [".tar.zst", "tzst"]]) {
             if (lower.endsWith(pair[0])) return pair[1];
         }
-        const dot = name.lastIndexOf(".");
-        return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+        const dot = lower.lastIndexOf(".");
+        return dot > 0 ? lower.slice(dot + 1) : "";
     }
 
     function canonicalExt(ext) {
-        return ({
-            "jpeg": "jpg", "jpe": "jpg", "jfif": "jpg", "jif": "jpg", "insp": "jpg",
-            "tif": "tiff",
-            "heif": "heic", "hif": "heic",
-            "j2k": "jp2", "jpf": "jp2", "jpx": "jp2",
-            "htm": "html", "xhtml": "html",
-            "aif": "aiff", "aifc": "aiff",
-            "oga": "ogg",
-            "qt": "mov", "quicktime": "mov",
-            "mpg4": "mp4", "mpeg": "mpg", "mpe": "mpg",
-            "3gpp": "3gp",
-            "264": "h264", "265": "h265", "hevc": "h265"
-        })[ext] || ext;
+        return root.own(root.extAliases, ext) ? root.extAliases[ext] : ext;
     }
 
     function parseEntries(paths) {
         const entries = [];
-        const seen = {};
+        const seen = Object.create(null);
         let rejected = 0;
         for (const raw of paths) {
-            if (typeof raw !== "string" || raw === "" || raw.charAt(0) !== "/") continue;
+            if (raw === "") continue;
+            if (typeof raw !== "string" || raw.charAt(0) !== "/") {
+                rejected++;
+                continue;
+            }
             if (seen[raw]) continue;
             seen[raw] = true;
             const name = raw.substring(raw.lastIndexOf("/") + 1);
-            const ext = extensionOf(name);
-            const kind = (catalog.kinds ? catalog.kinds[ext] : "") || "text";
+            const ext = root.extensionOf(name);
+            const kind = root.own(root.catalog.kinds, ext) ? root.catalog.kinds[ext] : "text";
             entries.push({ "path": raw, "name": name, "ext": ext, "kind": kind });
         }
         return { "entries": entries, "rejected": rejected };
     }
 
     function computeTargets(entries) {
-        if (!ready || entries.length === 0) return { "targets": [], "notice": "" };
+        if (!root.ready || entries.length === 0) return { "targets": [], "notice": "" };
         const kinds = [];
         for (const file of entries) {
             if (kinds.indexOf(file.kind) < 0) kinds.push(file.kind);
         }
         let common = null;
-        for (const kind of kinds) {
-            const list = catalog.targets[kind] || [];
+        for (const file of entries) {
+            const list = root.own(root.catalog.targetsByExt, file.ext)
+                ? root.catalog.targetsByExt[file.ext]
+                : (root.own(root.catalog.targets, file.kind) ? root.catalog.targets[file.kind] : []);
             const ids = [];
             for (const entry of list) {
-                if (catalog.engines && catalog.engines[entry.engine]) ids.push(entry.to);
+                if (!entry || typeof entry.to !== "string") continue;
+                if (!root.catalog.engines || !root.own(root.catalog.engines, entry.engine)
+                        || !root.catalog.engines[entry.engine]) continue;
+                if (ids.indexOf(entry.to) < 0) ids.push(entry.to);
             }
             common = common === null ? ids : common.filter(id => ids.indexOf(id) >= 0);
         }
-        const targets = common
-            ? common.filter(to => !entries.every(file => canonicalExt(file.ext) === canonicalExt(to)))
-            : [];
+        const targets = (common || []).filter(
+            to => !entries.every(file => root.canonicalExt(file.ext) === root.canonicalExt(to))
+        );
         if (targets.length > 0) return { "targets": targets, "notice": "" };
         if (kinds.length > 1) {
             return { "targets": [], "notice": plugin.t("mixed_kinds", "Select files of the same type to convert together") };
         }
         const missing = [];
-        for (const entry of catalog.targets[kinds[0]] || []) {
-            if (catalog.engines && catalog.engines[entry.engine]) continue;
-            const label = catalog.labels ? (catalog.labels[entry.engine] || entry.engine) : entry.engine;
+        const list = root.own(root.catalog.targets, kinds[0]) ? root.catalog.targets[kinds[0]] : [];
+        for (const entry of list) {
+            if (root.catalog.engines && root.own(root.catalog.engines, entry.engine)
+                    && root.catalog.engines[entry.engine]) continue;
+            const label = root.own(root.catalog.labels, entry.engine) ? root.catalog.labels[entry.engine] : entry.engine;
             if (missing.indexOf(label) < 0) missing.push(label);
         }
         return {
@@ -161,53 +189,32 @@ PluginMain {
         };
     }
 
-    function addFiles(paths) {
-        if (!allowed) return;
-        if (!ready) {
-            pendingPaths = pendingPaths.concat(paths);
-            if (!probing) probe();
+    function probeErrorText() {
+        const code = root.probeError || "driver";
+        return plugin.t("error_" + code, root.fallbackFor(code));
+    }
+
+    function refreshRingTargets() {
+        if (root.ringPaths.length === 0) {
+            root.ringTargets = [];
+            root.ringNotice = "";
             return;
         }
-        const parsed = parseEntries(paths);
-        const next = files.slice();
-        let added = 0;
-        for (const entry of parsed.entries) {
-            if (next.some(file => file.path === entry.path)) continue;
-            next.push(entry);
-            added++;
-        }
-        if (added > 0) {
-            files = next;
-            if (!busy) jobs = [];
-            notice = parsed.rejected > 0 ? plugin.t("unsupported", "Unsupported file type") : "";
-        } else if (parsed.rejected > 0) {
-            notice = plugin.t("unsupported", "Unsupported file type");
-        } else {
-            notice = "";
-        }
-    }
-
-    function removeFile(index) {
-        if (busy) return;
-        files = files.filter((file, i) => i !== index);
-    }
-
-    function reset() {
-        if (busy) return;
-        files = [];
-        jobs = [];
-        notice = "";
-    }
-
-    function refreshTargets() {
-        if (!ready || files.length === 0) {
-            availableTargets = [];
-            targetNotice = "";
+        if (!root.allowed) {
+            root.ringTargets = [];
+            root.ringNotice = plugin.t("error_blocked", root.errorFallbacks.blocked);
             return;
         }
-        const result = computeTargets(files);
-        availableTargets = result.targets;
-        targetNotice = result.notice;
+        if (!root.ready) {
+            root.ringTargets = [];
+            root.ringNotice = root.probing
+                ? plugin.t("loading_title", "Preparing converter")
+                : root.probeErrorText();
+            return;
+        }
+        const result = root.computeTargets(root.ringPaths);
+        root.ringTargets = result.targets;
+        root.ringNotice = result.notice;
     }
 
     function parseFileUris(text) {
@@ -225,81 +232,89 @@ PluginMain {
             } else if (trimmed.startsWith("/")) {
                 path = trimmed;
             }
-            if (path !== "" && paths.indexOf(path) < 0) paths.push(path);
+            if (path !== "" && path.charAt(0) === "/" && paths.indexOf(path) < 0) paths.push(path);
         }
         return paths;
     }
 
     function ringFromSelection() {
-        if (!allowed) return false;
-        if (!plugin.permissions.has("clipboard")) {
-            plugin.notify(plugin.t("title", "Filee"), plugin.t("error_blocked", "Allow this plugin to run programs in its settings"));
+        if (!plugin) return false;
+        if (!root.allowed) {
+            plugin.notify(plugin.t("title", "Filee"), plugin.t("error_blocked", root.errorFallbacks.blocked));
             return false;
         }
+        if (!plugin.permissions.has("clipboard")) {
+            plugin.notify(plugin.t("title", "Filee"), plugin.t("error_clipboard", "Allow this plugin to read the clipboard in its settings"));
+            return false;
+        }
+        const serial = ++root.selectionSerial;
         const types = ["text/uri-list", "x-special/gnome-copied-files", "text/plain"];
         const read = (index) => {
-            if (index >= types.length) return;
+            if (serial !== root.selectionSerial) return;
+            if (!root.allowed || !plugin.permissions.has("clipboard")) return;
+            if (index >= types.length) {
+                plugin.notify(plugin.t("title", "Filee"), plugin.t("error_no_selection", "Select files in a file manager first"));
+                return;
+            }
             const started = plugin.exec(["wl-paste", "--no-newline", "--type", types[index]], (code, out) => {
-                const paths = code === 0 ? parseFileUris(out) : [];
+                if (serial !== root.selectionSerial) return;
+                if (!root.allowed || !plugin.permissions.has("clipboard")) return;
+                if (code === -1) {
+                    plugin.notify(
+                        plugin.t("title", "Filee"),
+                        plugin.t("error_missing_tool", root.errorFallbacks.missing_tool).replace("{tool}", "wl-clipboard")
+                    );
+                    return;
+                }
+                const paths = code === 0 ? root.parseFileUris(out) : [];
                 if (paths.length > 0) {
-                    setRingPaths(paths);
+                    root.setRingPaths(paths);
+                    if (!root.ready && !root.probing) root.probe();
                     plugin.windows.open("ring");
                 } else {
                     read(index + 1);
                 }
             });
-            if (started === false) return;
+            if (started === false && serial === root.selectionSerial
+                    && root.allowed && plugin.permissions.has("clipboard")) {
+                plugin.notify(plugin.t("title", "Filee"), plugin.t("error_driver", root.errorFallbacks.driver));
+            }
         };
         read(0);
         return true;
     }
 
     function setRingPaths(paths) {
-        const parsed = parseEntries(paths);
+        const parsed = root.parseEntries(Array.isArray(paths) ? paths : []);
         if (parsed.entries.length === 0) {
-            ringSignature = "";
-            ringPaths = [];
-            ringTargets = [];
-            ringNotice = parsed.rejected > 0 ? plugin.t("unsupported", "Unsupported file type") : "";
-            return;
+            root.ringSignature = "";
+            root.ringPaths = [];
+            root.ringTargets = [];
+            root.ringNotice = parsed.rejected > 0 ? plugin.t("unsupported", "Unsupported file type") : "";
+            return false;
         }
         const signature = parsed.entries.map(entry => entry.path).join("\n");
-        if (signature === ringSignature) return;
-        ringSignature = signature;
-        ringPaths = parsed.entries;
-        if (!ready) {
-            ringTargets = [];
-            ringNotice = "";
-            return;
+        if (signature !== root.ringSignature) {
+            root.ringSignature = signature;
+            root.ringPaths = parsed.entries;
         }
-        const result = computeTargets(parsed.entries);
-        ringTargets = result.targets;
-        ringNotice = result.notice;
-    }
-
-    function refreshRingTargets() {
-        if (!ready || ringPaths.length === 0) {
-            ringTargets = [];
-            ringNotice = "";
-            return;
-        }
-        const result = computeTargets(ringPaths);
-        ringTargets = result.targets;
-        ringNotice = result.notice;
+        root.refreshRingTargets();
+        return true;
     }
 
     function updateJob(index, patch) {
-        jobs = jobs.map((job, i) => i === index ? Object.assign({}, job, patch) : job);
+        root.jobs = root.jobs.map((job, i) => i === index ? Object.assign({}, job, patch) : job);
     }
 
     function startConversion(entries, target) {
-        if (!allowed || !ready || busy || entries.length === 0) return false;
-        const calc = computeTargets(entries);
+        if (!root.allowed || !root.ready || root.busy || entries.length === 0) return false;
+        const calc = root.computeTargets(entries);
         if (calc.targets.indexOf(target) < 0) return false;
-        jobSerial++;
-        const serial = jobSerial;
-        jobs = entries.map((file, i) => ({
-            "id": serial + "-" + i,
+        const serial = ++root.batchSerial;
+        root.jobSerial++;
+        const stamp = root.jobSerial;
+        root.jobs = entries.map((file, i) => ({
+            "id": stamp + "-" + i,
             "path": file.path,
             "name": file.name,
             "target": target,
@@ -309,35 +324,30 @@ PluginMain {
             "detail": "",
             "outputs": []
         }));
-        queue = jobs.slice();
-        nextJob = 0;
-        busy = true;
-        notice = "";
-        runNext();
+        root.queue = root.jobs.slice();
+        root.nextJob = 0;
+        root.busy = true;
+        root.runNext(serial);
         return true;
     }
 
-    function convert(target) {
-        return startConversion(files, target);
-    }
-
     function convertRing(paths, target) {
-        const parsed = parseEntries(paths);
+        const parsed = root.parseEntries(Array.isArray(paths) ? paths : []);
         if (parsed.entries.length === 0) return false;
-        return startConversion(parsed.entries, target);
+        return root.startConversion(parsed.entries, target);
     }
 
-    function runNext() {
-        if (!busy) return;
-        if (nextJob >= queue.length) {
-            finishJobs();
+    function runNext(serial) {
+        if (!root.busy || serial !== root.batchSerial) return;
+        if (root.nextJob >= root.queue.length) {
+            root.finishJobs(serial);
             return;
         }
-        const index = nextJob;
-        const job = queue[index];
-        updateJob(index, { "status": "running" });
-        const started = plugin.exec(["python3", "-I", script, "convert", job.path, job.target], (code, out, err) => {
-            if (!busy) return;
+        const index = root.nextJob;
+        const job = root.queue[index];
+        root.updateJob(index, { "status": "running" });
+        const started = plugin.exec(["python3", "-I", root.script, "convert", job.path, job.target], (code, out, err) => {
+            if (!root.busy || serial !== root.batchSerial) return;
             let result = null;
             try {
                 result = JSON.parse((out || "").trim());
@@ -345,7 +355,7 @@ PluginMain {
                 result = null;
             }
             if (result && result.ok === true && code === 0) {
-                updateJob(index, {
+                root.updateJob(index, {
                     "status": "done",
                     "outputs": Array.isArray(result.outputs) ? result.outputs : []
                 });
@@ -353,104 +363,86 @@ PluginMain {
                 const error = result && typeof result.error === "string"
                     ? result.error
                     : (code === -1 ? "no_python" : "failed");
-                updateJob(index, {
+                root.updateJob(index, {
                     "status": "error",
                     "error": error,
                     "tool": result && result.tool ? String(result.tool) : "",
                     "detail": result && result.detail ? String(result.detail) : ""
                 });
-                if (err) plugin.log.warn(job.name + ": " + err.trim());
-                if (result && result.detail) plugin.log.warn(job.name + ": " + result.detail);
+                if (err) plugin.log.warn(job.name + ": " + String(err).trim());
+                if (result && result.detail) plugin.log.warn(job.name + ": " + String(result.detail));
             }
-            nextJob++;
-            runNext();
+            root.nextJob++;
+            root.runNext(serial);
         });
         if (started === false) {
-            updateJob(index, { "status": "error", "error": "blocked" });
-            nextJob++;
-            Qt.callLater(runNext);
+            if (!root.busy || serial !== root.batchSerial) return;
+            root.updateJob(index, { "status": "error", "error": "blocked" });
+            root.nextJob++;
+            Qt.callLater(() => root.runNext(serial));
         }
     }
 
-    function finishJobs() {
-        busy = false;
-        queue = [];
-        nextJob = 0;
-        if (popupShown) return;
-        const done = jobs.filter(job => job.status === "done").length;
-        const failed = jobs.length - done;
+    function finishJobs(serial) {
+        if (serial !== root.batchSerial) return;
+        root.busy = false;
+        root.queue = [];
+        root.nextJob = 0;
+        const done = root.jobs.filter(job => job.status === "done").length;
+        const failed = root.jobs.length - done;
         if (done > 0) {
             let body = failed > 0
-                ? plugin.t("done_mixed", "{done} converted, {failed} failed").replace("{done}", done).replace("{failed}", failed)
+                ? plugin.t("done_mixed", "{done} converted, {failed} failed")
+                    .replace("{done}", done).replace("{failed}", failed)
                 : (done === 1
-                    ? plugin.t("done_one", "1 file converted")
-                    : plugin.t("done_many", "{n} files converted").replace("{n}", done));
-            const outputs = jobs.reduce((all, job) => all.concat(job.outputs || []), []);
+                    ? plugin.t("done_one", "1 file saved next to the source")
+                    : plugin.t("done_many", "{n} files saved next to the sources").replace("{n}", done));
+            const outputs = root.jobs.reduce((all, job) => all.concat(job.outputs || []), []);
             if (failed === 0 && outputs.length === 1) {
                 body = plugin.t("saved_to", "Saved: {path}").replace("{path}", outputs[0]);
             }
             plugin.notify(plugin.t("done_title", "Converted"), body);
         } else if (failed > 0) {
-            plugin.notify(plugin.t("failed_title", "Conversion failed"), errorText(jobs[0]));
+            plugin.notify(plugin.t("failed_title", "Conversion failed"), root.errorText(root.jobs[0]));
         }
+        root.jobs = [];
     }
 
     function abortJobs() {
-        queue = [];
-        nextJob = 0;
-        busy = false;
-        jobs = jobs.map(job => (job.status === "done" || job.status === "error")
-            ? job
-            : Object.assign({}, job, { "status": "error", "error": "blocked", "tool": "", "detail": "" }));
+        root.batchSerial++;
+        root.queue = [];
+        root.nextJob = 0;
+        root.busy = false;
+        root.jobs = [];
     }
 
     function errorText(job) {
         if (!job || !job.error) return "";
         const key = "error_" + job.error;
-        const fallback = errorFallbacks[job.error] || errorFallbacks.failed;
-        return plugin.t(key, fallback).replace("{tool}", job.tool || "");
+        return plugin.t(key, root.fallbackFor(job.error)).replace("{tool}", job.tool || "");
     }
 
-    function fileUrl(path) {
-        return "file://" + String(path).split("/").map(encodeURIComponent).join("/");
-    }
-
-    function openOutput(path) {
-        plugin.openUrl(fileUrl(path));
-    }
-
-    function openFolder(path) {
-        const text = String(path);
-        const cut = text.lastIndexOf("/");
-        plugin.openUrl(fileUrl(cut > 0 ? text.slice(0, cut) : "/"));
-    }
-
-    function installHyprlandHook() {
-        if (!allowed || hyprHookInstalled || !plugin) return;
-        const id = plugin.id;
-        const lua = [
+    function hyprInstallScript() {
+        const id = plugin ? plugin.id : "";
+        const lines = [
             'local function cmd(m) hl.exec_cmd("serpantinum plugin ipc ' + id + ' " .. m) end',
             'if _filee_ring then',
-            '  if _filee_ring.press then _filee_ring.press:remove() end',
-            '  if _filee_ring.release then _filee_ring.release:remove() end',
             '  if _filee_ring.keySub then _filee_ring.keySub:remove() end',
             '  if _filee_ring.keybind then _filee_ring.keybind:remove() end',
-            '  if _filee_ring.timer then _filee_ring.timer:set_enabled(false) end',
-            '  if _filee_ring.closeTimer then _filee_ring.closeTimer:set_enabled(false) end',
             '  if _filee_ring.copyTimer then _filee_ring.copyTimer:set_enabled(false) end',
             'end',
             '_filee_ring = {}',
-            'local function is_terminal()',
+            'local function is_file_manager()',
             '  local w = hl.get_active_window()',
             '  if not w then return false end',
             '  local cls = string.lower(tostring(w.class or ""))',
-            '  for _, name in ipairs({ "kitty", "foot", "alacritty", "wezterm", "konsole", "terminal", "xterm", "urxvt" }) do',
+            '  for _, name in ipairs({ "nautilus", "dolphin", "thunar", "nemo", "pcmanfm", "caja", "krusader", "doublecmd", "spacefm", "io.elementary.files" }) do',
             '    if cls:find(name, 1, true) then return true end',
             '  end',
             '  return false',
             'end',
             'local function trigger()',
-            '  if is_terminal() then return end',
+            '  if not is_file_manager() then return end',
             '  if _filee_ring.copyTimer then _filee_ring.copyTimer:set_enabled(false) end',
             '  _filee_ring.copyTimer = hl.timer(function()',
             '    _filee_ring.copyTimer = nil',
@@ -460,66 +452,111 @@ PluginMain {
             '      cmd("ringSelection")',
             '    end, { timeout = 200, type = "oneshot" })',
             '  end, { timeout = 80, type = "oneshot" })',
-            'end',
-            '_filee_ring.keySub = hl.on("input.keyboard.key", function(keycode, time, state)',
-            '  if keycode ~= 37 and keycode ~= 105 then',
-            '    if state == 1 then _filee_ring.lastCtrl = 0 end',
-            '    return',
-            '  end',
-            '  if state ~= 1 then return end',
-            '  if _filee_ring.lastCtrl and time - _filee_ring.lastCtrl <= 350 then',
-            '    _filee_ring.lastCtrl = 0',
-            '    trigger()',
-            '  else',
-            '    _filee_ring.lastCtrl = time',
-            '  end',
-            'end)',
-            '_filee_ring.keybind = hl.bind("SUPER + ALT + C", trigger)',
-            'return "ok"'
-        ].join("\n");
-        const started = plugin.exec(["hyprctl", "repl", lua], (code, out, err) => {
-            if (code !== 0) {
-                hyprHookInstalled = false;
-                plugin.log.warn("hyprctl ring hook: " + String(err || out || "").trim());
-            }
-        });
-        if (started !== false) hyprHookInstalled = true;
+            'end'
+        ];
+        if (root.doubleTapEnabled) {
+            lines.push(
+                '_filee_ring.keySub = hl.on("input.keyboard.key", function(keycode, time, state)',
+                '  if keycode ~= 37 and keycode ~= 105 then',
+                '    if state == 1 then _filee_ring.lastCtrl = 0 end',
+                '    return',
+                '  end',
+                '  if state ~= 1 then return end',
+                '  if _filee_ring.lastCtrl and time - _filee_ring.lastCtrl <= 350 then',
+                '    _filee_ring.lastCtrl = 0',
+                '    trigger()',
+                '  else',
+                '    _filee_ring.lastCtrl = time',
+                '  end',
+                'end)'
+            );
+        }
+        if (root.superAltCEnabled) {
+            lines.push('_filee_ring.keybind = hl.bind("SUPER + ALT + C", trigger)');
+        }
+        lines.push('return "ok"');
+        return lines.join("\n");
     }
 
-    function removeHyprlandHook() {
-        if (!hyprHookInstalled) return;
-        hyprHookInstalled = false;
-        const lua = [
+    function hyprCleanupScript() {
+        return [
             'if _filee_ring then',
-            '  if _filee_ring.press then _filee_ring.press:remove() end',
-            '  if _filee_ring.release then _filee_ring.release:remove() end',
             '  if _filee_ring.keySub then _filee_ring.keySub:remove() end',
             '  if _filee_ring.keybind then _filee_ring.keybind:remove() end',
-            '  if _filee_ring.timer then _filee_ring.timer:set_enabled(false) end',
-            '  if _filee_ring.closeTimer then _filee_ring.closeTimer:set_enabled(false) end',
             '  if _filee_ring.copyTimer then _filee_ring.copyTimer:set_enabled(false) end',
             '  _filee_ring = nil',
             'end',
             'return "ok"'
         ].join("\n");
-        plugin.exec(["hyprctl", "repl", lua], (code, out, err) => {
-            if (code !== 0) plugin.log.warn("hyprctl hook cleanup: " + String(err || out || "").trim());
+    }
+
+    function runHyprCleanup() {
+        if (!plugin) return;
+        const started = plugin.exec(["hyprctl", "repl", root.hyprCleanupScript()], (code, out, err) => {
+            if (code !== 0 && code !== -1) {
+                plugin.log.warn("hyprctl hook cleanup: " + String(err || out || "").trim());
+            }
         });
+        if (started === false) plugin.log.warn("hyprctl hook cleanup is blocked by permissions");
+    }
+
+    function installHyprlandHook() {
+        if (!root.allowed || root.hyprHookInstalled || root.hyprHookPending || !plugin) return;
+        const serial = ++root.hyprHookSerial;
+        root.hyprHookPending = true;
+        const started = plugin.exec(["hyprctl", "repl", root.hyprInstallScript()], (code, out, err) => {
+            if (serial !== root.hyprHookSerial) {
+                if (code === 0) root.runHyprCleanup();
+                return;
+            }
+            root.hyprHookPending = false;
+            if (code !== 0) {
+                root.hyprHookInstalled = false;
+                plugin.log.warn("hyprctl ring hook: " + String(err || out || "").trim());
+                return;
+            }
+            root.hyprHookInstalled = true;
+            if (!root.allowed) {
+                root.hyprHookReinstall = false;
+                root.hyprHookSerial++;
+                root.hyprHookInstalled = false;
+                root.runHyprCleanup();
+            } else if (root.hyprHookReinstall) {
+                root.hyprHookReinstall = false;
+                root.hyprHookInstalled = false;
+                root.installHyprlandHook();
+            }
+        });
+        if (started === false && serial === root.hyprHookSerial) {
+            root.hyprHookPending = false;
+            root.hyprHookInstalled = false;
+        }
+    }
+
+    function removeHyprlandHook() {
+        const active = root.hyprHookInstalled || root.hyprHookPending;
+        root.hyprHookSerial++;
+        root.hyprHookInstalled = false;
+        root.hyprHookPending = false;
+        root.hyprHookReinstall = false;
+        if (active) root.runHyprCleanup();
+    }
+
+    function refreshHyprlandHook() {
+        if (!root.allowed || !plugin) return;
+        if (root.hyprHookPending) {
+            root.hyprHookReinstall = true;
+            return;
+        }
+        root.hyprHookInstalled = false;
+        root.installHyprlandHook();
     }
 
     Ipc {
-        function convert(path, target) {
-            root.addFiles([String(path)]);
-            root.convert(String(target));
-        }
-
-        function reset() {
-            root.reset();
-        }
-
         function ringOpen(path) {
             root.setRingPaths(path !== undefined ? [String(path)] : []);
             plugin.windows.open("ring");
+            return true;
         }
 
         function ringFromClipboard() {
@@ -540,30 +577,36 @@ PluginMain {
     }
 
     onLoaded: {
-        if (allowed) {
-            probe();
-            installHyprlandHook();
+        if (root.allowed) {
+            root.probe();
+            root.installHyprlandHook();
         }
     }
-    onUnloading: removeHyprlandHook()
+    onUnloading: {
+        root.selectionSerial++;
+        root.probeSerial++;
+        root.probing = false;
+        root.abortJobs();
+        root.removeHyprlandHook();
+    }
     onAllowedChanged: {
-        if (allowed) {
-            if (!ready && !probing) probe();
-            installHyprlandHook();
+        if (root.allowed) {
+            root.probe();
+            root.installHyprlandHook();
         } else {
-            probing = false;
-            removeHyprlandHook();
-            if (busy) abortJobs();
+            root.probeSerial++;
+            root.selectionSerial++;
+            root.probing = false;
+            root.ready = false;
+            root.probeError = "";
+            root.catalog = ({ "kinds": {}, "targets": {}, "engines": {}, "labels": {} });
+            root.abortJobs();
+            root.removeHyprlandHook();
+            root.refreshRingTargets();
         }
     }
-    onFilesChanged: refreshTargets()
-    onCatalogChanged: {
-        refreshTargets();
-        refreshRingTargets();
-    }
-    onReadyChanged: {
-        refreshTargets();
-        refreshRingTargets();
-    }
-    onPopupShownChanged: if (popupShown && allowed && !ready && !probing) probe()
+    onCatalogChanged: root.refreshRingTargets()
+    onReadyChanged: root.refreshRingTargets()
+    onDoubleTapEnabledChanged: root.refreshHyprlandHook()
+    onSuperAltCEnabledChanged: root.refreshHyprlandHook()
 }
