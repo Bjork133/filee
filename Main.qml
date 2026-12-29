@@ -436,7 +436,7 @@ PluginMain {
             '  local w = hl.get_active_window()',
             '  if not w then return false end',
             '  local cls = string.lower(tostring(w.class or ""))',
-            '  for _, name in ipairs({ "nautilus", "dolphin", "thunar", "nemo", "pcmanfm", "caja", "krusader", "doublecmd", "spacefm", "io.elementary.files" }) do',
+            '  for _, name in ipairs({ "nautilus", "dolphin", "thunar", "nemo", "pcmanfm", "caja", "krusader", "doublecmd", "spacefm", "io.elementary.files", "ski-file-manager" }) do',
             '    if cls:find(name, 1, true) then return true end',
             '  end',
             '  return false',

@@ -136,7 +136,7 @@ If the popup is closed when a batch finishes, a notification reports the saved p
 - The double-tap Ctrl and Super+Alt+C triggers are settings, installed into Hyprland's Lua runtime
   while the plugin is loaded. They only fire when the focused window is one of the supported file
   managers (`nautilus`, `dolphin`, `thunar`, `nemo`, `pcmanfm`, `caja`, `krusader`, `doublecmd`,
-  `spacefm`, `io.elementary.files`) that copy the selection with Ctrl+C. The ring reads files from the
+  `spacefm`, `io.elementary.files`, `ski-file-manager`) that copy the selection with Ctrl+C. The ring reads files from the
   clipboard; clicking a slice starts conversion. The hook is removed when the plugin is unloaded or
   disabled, and nothing is written to Hyprland's configuration files.
 
