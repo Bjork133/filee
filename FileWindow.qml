@@ -11,6 +11,9 @@ PluginWindow {
     screen: root.main ? root.main.pickerScreen : null
     layer: "overlay"
     exclusiveZone: -1
+    mask: Region {
+        item: picker
+    }
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
     anchors {
         top: true
