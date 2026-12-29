@@ -1,7 +1,7 @@
 # Filee for Serpantinum
 
-A small offline file converter in the style of [Serpantinum](https://serpantinum.dev). Pick files in a
-popup, drop them on a format, and get the result next to the original.
+A small offline file converter in the style of [Serpantinum](https://serpantinum.dev). Open the format
+ring for files selected in a file manager, pick a format, and get the result next to the original.
 
 It follows the main idea of [Filee](https://github.com/KnifeLemon/Filee): your files are converted on
 your own computer, without uploading them anywhere. Instead of bundling a full converter, this plugin
@@ -37,7 +37,7 @@ uses the conversion tools already installed on the system.
     are recognised but their readers are not ported yet);
   - CAD (DXF → SVG, PDF, PNG, JPG with lines, circles, arcs, polylines and text; DWG needs LibreDWG).
 
-Formats whose tool is missing are hidden. If no target remains, the popup says which tool to install.
+Formats whose tool is missing are hidden. If no target remains, the ring says which tool to install.
 
 ## Install
 
@@ -53,24 +53,19 @@ For development, link the checkout instead:
 serpantinum plugin link .
 ```
 
-Then add **Filee** to the bar in **Settings → Bar → General**, or use it from the bar's menu module.
+There is no bar icon or popup; the plugin only adds the format ring window.
 
 ## Use
 
-- Click the bar icon to open the popup, or run:
-
-  ```sh
-  serpantinum plugin popup bjork133.filee filee toggle
-  ```
-
-- Drop files onto the popup, or press **Choose files** / **Add files** to pick them with the shell's file
-  picker. Files of the same type can be converted together.
-- To open the format ring from a file manager, select one or more files and either double-tap **Ctrl**
-  quickly or press **Super+Alt+C**. Both shortcuts are settings (double-tap is on by default,
-  Super+Alt+C is off by default) and only act while a file manager is focused. The ring opens in the
-  centre of the screen; pick a format and click it to convert. This asks the focused file manager to
-  copy its selection with Ctrl+C and reads the copied `text/uri-list`, so the selection ends up in your
-  clipboard.
+- Select one or more files in a file manager, then open the ring:
+  - On **Hyprland**, double-tap **Ctrl** quickly or press **Super+Alt+C**. Both shortcuts are settings
+    (double-tap is on by default, Super+Alt+C is off by default) and only act while a file manager is
+    focused. This asks the focused file manager to copy its selection with Ctrl+C and reads the copied
+    `text/uri-list`, so the selection ends up in your clipboard.
+  - On any other compositor, copy the files in the file manager, then run
+    `serpantinum plugin ipc bjork133.filee ringSelection` from a keybind.
+- The ring opens in the centre of the screen; pick a format and click it to convert. Click outside the
+  ring or press **Escape** to close it.
 - When a file has more than 7 targets, the ring first shows **groups** as round slices; click a group
   and its formats grow out as a second layer around it. Click another group to switch, click the
   selected group again or right-click to go back to the groups, and use the mouse wheel while
@@ -78,13 +73,9 @@ Then add **Filee** to the bar in **Settings → Bar → General**, or use it fro
 - Pick a format in the donut around the centre to convert every selected file. Each file is converted
   next to its source; an existing file is never overwritten (a `-2`, `-3`, … suffix is added to the
   name instead).
-- The UI uses Serpantinum SDK cards, buttons and rounded corners (`ThemeBackend.borderRadius`), and all
-  colours come from the Serpantinum theme, so Matugen palettes, glass and custom accents apply
+- The ring uses the Serpantinum theme, so Matugen palettes, glass and custom accents apply
   automatically.
-- The **Results** list shows each job. **Open** opens the converted file; for multi-file results (such as
-  a PDF with several pages) **Folder** opens the source folder.
-
-If the popup is closed when a batch finishes, a notification reports the saved path.
+- A notification reports the saved path or the failure when a conversion finishes.
 
 ## Supported conversions
 
@@ -131,8 +122,6 @@ If the popup is closed when a batch finishes, a notification reports the saved p
 - It does not use the internet and uploads nothing.
 - Temporary LibreOffice profiles and intermediate files live in a temporary folder that is removed after
   each conversion.
-- Dropping files onto the popup depends on the compositor passing drag-and-drop to layer surfaces. If
-  drops do not arrive, use **Choose files**.
 - The double-tap Ctrl and Super+Alt+C triggers are settings, installed into Hyprland's Lua runtime
   while the plugin is loaded. They only fire when the focused window is one of the supported file
   managers (`nautilus`, `dolphin`, `thunar`, `nemo`, `pcmanfm`, `caja`, `krusader`, `doublecmd`,

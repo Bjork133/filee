@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell
 import Quickshell.Wayland
 import qs.sdk
 
@@ -54,11 +53,6 @@ PluginWindow {
     readonly property real centerRadius: layered
         ? groupRingMid - groupBand / 2 - plugin.s(14)
         : collapsedMid - singleBand / 2 - plugin.s(14)
-    readonly property real hitRadius: Math.max(
-        collapsedMid + Math.max(singleBand, plugin.s(96)) / 2,
-        expandedGroupMid + plugin.s(46) / 2,
-        expandedFormatMid + plugin.s(64) / 2
-    ) + plugin.s(16)
     readonly property string themeSignature: [
         plugin.theme.base, plugin.theme.mantle, plugin.theme.crust,
         plugin.theme.surface0, plugin.theme.surface1, plugin.theme.surface2,
@@ -77,10 +71,6 @@ PluginWindow {
         left: true
         right: true
     }
-    mask: Region {
-        item: maskArea
-    }
-
     function groupLabel(index) {
         return plugin.t("group_label", "Group {n}").replace("{n}", index + 1);
     }
@@ -314,14 +304,6 @@ PluginWindow {
         id: surface
 
         anchors.fill: parent
-
-        Item {
-            id: maskArea
-
-            anchors.centerIn: parent
-            width: root.hitRadius * 2
-            height: root.hitRadius * 2
-        }
 
         Canvas {
             id: ringCanvas
