@@ -187,6 +187,64 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(bz2.open(result["outputs"][0], "rb").read(), b"compress me\n")
 
 
+    def test_archive_read_only_directory(self):
+        import io
+        import stat
+        import tarfile
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            zip_src = folder / "fromzip.zip"
+            with zipfile.ZipFile(zip_src, "w") as archive:
+                info = zipfile.ZipInfo("locked/")
+                info.external_attr = (stat.S_IFDIR | 0o555) << 16
+                archive.writestr(info, b"")
+                archive.writestr("locked/file.txt", "hello")
+            result = convert.convert_file(zip_src, "tar")
+            self.assertTrue(result["ok"], result)
+            with tarfile.open(result["outputs"][0], "r:") as archive:
+                self.assertEqual(archive.extractfile("locked/file.txt").read(), b"hello")
+
+            tar_src = folder / "fromtar.tar"
+            with tarfile.open(tar_src, "w") as archive:
+                directory = tarfile.TarInfo("locked")
+                directory.type = tarfile.DIRTYPE
+                directory.mode = 0o555
+                archive.addfile(directory)
+                payload = b"hello"
+                entry = tarfile.TarInfo("locked/file.txt")
+                entry.size = len(payload)
+                archive.addfile(entry, io.BytesIO(payload))
+            result = convert.convert_file(tar_src, "zip")
+            self.assertTrue(result["ok"], result)
+            with zipfile.ZipFile(result["outputs"][0]) as archive:
+                self.assertEqual(archive.read("locked/file.txt"), b"hello")
+
+    def test_failed_compressed_write_leaves_no_partial_output(self):
+        import gzip
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            src = folder / "note.txt.gz"
+            with gzip.open(src, "wb") as stream:
+                stream.write(b"compress me\n")
+            real_copy = shutil.copyfileobj
+            calls = 0
+
+            def failing_copy(source, destination, *args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("simulated stop")
+                return real_copy(source, destination, *args, **kwargs)
+
+            with mock.patch.object(convert.shutil, "copyfileobj", side_effect=failing_copy):
+                result = convert.convert_file(src, "bz2")
+            self.assertFalse(result["ok"])
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), ["note.txt.gz"])
+
     def test_archive_keeps_links_and_executable_mode(self):
         import tarfile
 

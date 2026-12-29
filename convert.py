@@ -1081,7 +1081,7 @@ def _extract_zip(src, folder):
             if info.is_dir() or stat.S_ISDIR(mode):
                 target.mkdir(parents=True, exist_ok=True)
                 if mode & 0o777:
-                    os.chmod(target, mode & 0o777)
+                    os.chmod(target, (mode & 0o777) | 0o700)
                 continue
             if stat.S_ISLNK(mode):
                 link_name = archive.read(info).decode("utf-8", "surrogateescape")
@@ -1108,7 +1108,7 @@ def _extract_tar(src, folder):
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
                 if member.mode & 0o777:
-                    os.chmod(target, member.mode & 0o777)
+                    os.chmod(target, (member.mode & 0o777) | 0o700)
                 continue
             if member.issym():
                 if not _safe_link_target(folder, target, member.linkname):
@@ -1192,14 +1192,26 @@ def convert_archive(src, target, kind):
             except (OSError, EOFError, lzma.LZMAError) as error:
                 raise ConversionError("failed", detail=str(error))
             out = allocate_outputs(src, target, 1)[0]
-            if target == "gz":
-                writer = gzip.open(out, "wb")
-            elif target == "bz2":
-                writer = bz2.open(out, "wb")
-            else:
-                writer = lzma.open(out, "wb", format=lzma.FORMAT_XZ)
-            with writer, open(raw, "rb") as reader:
-                shutil.copyfileobj(reader, writer)
+            fd, temp_name = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.", suffix=".part")
+            os.close(fd)
+            temporary = Path(temp_name)
+            try:
+                if target == "gz":
+                    writer = gzip.open(temporary, "wb")
+                elif target == "bz2":
+                    writer = bz2.open(temporary, "wb")
+                else:
+                    writer = lzma.open(temporary, "wb", format=lzma.FORMAT_XZ)
+                with writer, open(raw, "rb") as reader:
+                    shutil.copyfileobj(reader, writer)
+                os.chmod(temporary, 0o644)
+                _move_no_overwrite(temporary, out)
+            except BaseException:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+                raise
         return [out]
     if ext not in ARCHIVE_ZIP_EXTS and ext not in ARCHIVE_TAR_EXTS:
         seven = shutil.which("7z") or shutil.which("7zz") or shutil.which("7za")
@@ -3696,7 +3708,12 @@ def convert_file(source, target):
     return {"ok": True, "outputs": [str(path) for path in outputs]}
 
 
+def _exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 def main(argv):
+    signal.signal(signal.SIGTERM, _exit_on_signal)
     if len(argv) == 2 and argv[1] == "catalog":
         print(json.dumps(catalog(), ensure_ascii=False))
         return 0
